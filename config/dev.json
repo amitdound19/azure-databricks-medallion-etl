@@ -1,0 +1,35 @@
+
+{
+  "environment": "dev",
+  "project_name": "azure-databricks-medallion-etl",
+
+  "azure": {
+    "storage_account": "stdeprojectamitdev",
+    "container": "de-project",
+    "storage_base_path": "abfss://de-project@stdeprojectamitdev.dfs.core.windows.net/"
+  },
+
+  "salesforce": {
+    "login_url": "https://orgfarm-79911b246b-dev-ed.develop.my.salesforce.com",
+    "objects": [
+      "Account",
+      "Contact",
+      "Opportunity"
+    ],
+    "incremental_column": "SystemModstamp",
+    "key_vault_name": "kv-de-project-amit-dev",
+    "client_id_secret_name": "salesforce-client-id",
+    "client_secret_secret_name": "salesforce-client-secret"
+  },
+
+  "paths": {
+    "raw": "raw/rest_api/",
+    "bronze": "bronze/rest_api/",
+    "silver": "silver/",
+    "gold": "gold/",
+    "checkpoints": "checkpoints/",
+    "audit": "audit/",
+    "quarantine": "quarantine/",
+    "metadata": "metadata/"
+  }
+}
