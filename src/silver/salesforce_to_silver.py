@@ -17,6 +17,10 @@ from pyspark.sql.window import Window
 logger = logging.getLogger(__name__)
 
 
+# ---------------------------------------------------------
+# CONFIGURATION
+# ---------------------------------------------------------
+
 CATALOG_NAME = "adb_de_project_dev"
 
 SALESFORCE_TABLES = {
@@ -35,25 +39,34 @@ SALESFORCE_TABLES = {
 }
 
 
+# ---------------------------------------------------------
+# READ BRONZE TABLE
+# ---------------------------------------------------------
+
 def read_bronze_table(
     spark: SparkSession,
     table_name: str
 ) -> DataFrame:
-    """Read a Salesforce Bronze Delta table."""
 
     logger.info("Reading Bronze table: %s", table_name)
 
     return spark.table(table_name)
 
 
+# ---------------------------------------------------------
+# STANDARDIZE STRING COLUMNS
+# ---------------------------------------------------------
+
 def standardize_string_columns(
     df: DataFrame
 ) -> DataFrame:
-    """Trim leading and trailing spaces from string columns."""
+
+    logger.info("Standardizing string columns.")
 
     for field in df.schema.fields:
 
         if field.dataType.simpleString() == "string":
+
             df = df.withColumn(
                 field.name,
                 trim(col(field.name))
@@ -62,13 +75,15 @@ def standardize_string_columns(
     return df
 
 
+# ---------------------------------------------------------
+# REMOVE DUPLICATE RECORDS
+# ---------------------------------------------------------
+
 def remove_duplicate_records(
     df: DataFrame
 ) -> DataFrame:
-    """
-    Keep the latest record for each Salesforce Id,
-    based on SystemModstamp.
-    """
+
+    logger.info("Removing duplicate Salesforce records.")
 
     window_spec = (
         Window
@@ -92,14 +107,19 @@ def remove_duplicate_records(
     return deduplicated_df
 
 
+# ---------------------------------------------------------
+# VALIDATE PRIMARY KEY
+# ---------------------------------------------------------
+
 def validate_primary_key(
     df: DataFrame,
     object_name: str
 ) -> None:
-    """
-    Validate that Salesforce Id is present
-    and not null or empty.
-    """
+
+    logger.info(
+        "Validating primary key for %s.",
+        object_name
+    )
 
     invalid_count = (
         df.filter(
@@ -110,28 +130,36 @@ def validate_primary_key(
     )
 
     if invalid_count > 0:
+
         raise ValueError(
             f"{object_name} contains {invalid_count} "
-            "records with invalid Salesforce Id"
+            "records with invalid Salesforce Id."
         )
 
+
+# ---------------------------------------------------------
+# CONVERT SALESFORCE DATA TYPES
+# ---------------------------------------------------------
 
 def convert_salesforce_data_types(
     df: DataFrame,
     object_name: str
 ) -> DataFrame:
-    """Convert Salesforce timestamp and date fields."""
+
+    logger.info(
+        "Converting data types for %s.",
+        object_name
+    )
 
     if "SystemModstamp" in df.columns:
+
         df = df.withColumn(
             "SystemModstamp",
-            to_timestamp(
-                col("SystemModstamp"),
-                "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
-            )
+            to_timestamp(col("SystemModstamp"))
         )
 
     if object_name == "Opportunity":
+
         df = df.withColumn(
             "CloseDate",
             to_date(col("CloseDate"), "yyyy-MM-dd")
@@ -140,10 +168,13 @@ def convert_salesforce_data_types(
     return df
 
 
+# ---------------------------------------------------------
+# ADD SILVER METADATA
+# ---------------------------------------------------------
+
 def add_silver_metadata(
     df: DataFrame
 ) -> DataFrame:
-    """Add Silver processing timestamp."""
 
     return df.withColumn(
         "_silver_processed_timestamp",
@@ -151,53 +182,58 @@ def add_silver_metadata(
     )
 
 
+# ---------------------------------------------------------
+# TRANSFORM SALESFORCE DATA
+# ---------------------------------------------------------
+
 def transform_salesforce_data(
     df: DataFrame,
     object_name: str
 ) -> DataFrame:
-    """
-    Apply reusable Silver transformations
-    to a Salesforce DataFrame.
-    """
 
     logger.info(
-        "Starting Silver transformation for %s",
+        "Starting Silver transformation for %s.",
         object_name
     )
 
-    # 1. Remove Salesforce API attributes metadata
+    # 1. Remove Salesforce API attributes metadata.
     if "attributes" in df.columns:
         df = df.drop("attributes")
 
-    # 2. Standardize string columns
+    # 2. Standardize string columns.
     df = standardize_string_columns(df)
 
-    # 3. Validate primary key
+    # 3. Validate Salesforce primary key.
     validate_primary_key(df, object_name)
 
-    # 4. Remove duplicate records
+    # 4. Remove duplicate records.
     df = remove_duplicate_records(df)
 
-    # 5. Convert data types
+    # 5. Convert data types.
     df = convert_salesforce_data_types(
         df,
         object_name
     )
 
-    # 6. Add Silver processing metadata
+    # 6. Add Silver metadata.
     df = add_silver_metadata(df)
 
     return df
 
 
+# ---------------------------------------------------------
+# WRITE SILVER TABLE
+# ---------------------------------------------------------
+
 def write_silver_table(
     df: DataFrame,
     target_table: str
 ) -> None:
-    """
-    Write the transformed DataFrame
-    to a Unity Catalog managed Delta table.
-    """
+
+    logger.info(
+        "Writing Silver Delta table: %s",
+        target_table
+    )
 
     (
         df.write
@@ -208,10 +244,14 @@ def write_silver_table(
     )
 
     logger.info(
-        "Silver Delta table written: %s",
+        "Silver Delta table written successfully: %s",
         target_table
     )
 
+
+# ---------------------------------------------------------
+# PROCESS SALESFORCE OBJECT
+# ---------------------------------------------------------
 
 def process_salesforce_object(
     spark: SparkSession,
@@ -219,14 +259,13 @@ def process_salesforce_object(
     source_table: str,
     target_table: str
 ) -> dict[str, Any]:
-    """Process one Salesforce object from Bronze to Silver."""
 
     logger.info(
-        "Processing %s from Bronze to Silver",
+        "Processing %s from Bronze to Silver.",
         object_name
     )
 
-    # Step 1: Read Bronze
+    # Step 1: Read Bronze.
     bronze_df = read_bronze_table(
         spark,
         source_table
@@ -234,33 +273,45 @@ def process_salesforce_object(
 
     bronze_count = bronze_df.count()
 
-    # Step 2: Transform Bronze data
+    # Step 2: Transform Bronze data.
     silver_df = transform_salesforce_data(
         bronze_df,
         object_name
     )
 
-    # Step 3: Write Silver Delta table
+    # Step 3: Calculate expected deduplicated records.
+    expected_silver_count = silver_df.count()
+
+    # Step 4: Write Silver Delta table.
     write_silver_table(
         silver_df,
         target_table
     )
 
-    # Step 4: Validate the Silver table
-    silver_count = (
+    # Step 5: Validate Silver table.
+    actual_silver_count = (
         spark.table(target_table).count()
     )
 
-    if silver_count > bronze_count:
+    if actual_silver_count != expected_silver_count:
+
         raise RuntimeError(
-            f"Silver count exceeds Bronze count for {object_name}"
+            f"Silver validation failed for {object_name}. "
+            f"Expected: {expected_silver_count}, "
+            f"Actual: {actual_silver_count}"
+        )
+
+    if actual_silver_count > bronze_count:
+
+        raise RuntimeError(
+            f"Silver count exceeds Bronze count for {object_name}."
         )
 
     logger.info(
         "%s completed. Bronze: %s | Silver: %s",
         object_name,
         bronze_count,
-        silver_count
+        actual_silver_count
     )
 
     return {
@@ -268,17 +319,20 @@ def process_salesforce_object(
         "source_table": source_table,
         "target_table": target_table,
         "bronze_count": bronze_count,
-        "silver_count": silver_count,
+        "silver_count": actual_silver_count,
         "status": "SUCCESS"
     }
 
 
+# ---------------------------------------------------------
+# MAIN SILVER PIPELINE
+# ---------------------------------------------------------
+
 def run_salesforce_silver_pipeline(
     spark: SparkSession
 ) -> dict[str, Any]:
-    """Execute Bronze-to-Silver processing for all objects."""
 
-    logger.info("Salesforce Silver pipeline started")
+    logger.info("Salesforce Silver pipeline started.")
 
     results = {}
 
@@ -301,6 +355,13 @@ def run_salesforce_silver_pipeline(
     total_silver = sum(
         item["silver_count"]
         for item in results.values()
+    )
+
+    logger.info(
+        "Salesforce Silver pipeline completed. "
+        "Bronze: %s | Silver: %s",
+        total_bronze,
+        total_silver
     )
 
     return {
