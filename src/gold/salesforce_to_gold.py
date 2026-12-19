@@ -307,3 +307,179 @@ def validate_dim_contact(spark: SparkSession):
         FROM adb_de_project_dev.gold.dim_contact
         ORDER BY last_name
     """).show(truncate=False)
+
+
+
+
+def create_fact_opportunity(spark: SparkSession):
+
+    source_table = (
+        "adb_de_project_dev.silver.salesforce_opportunity"
+    )
+
+    account_table = (
+        "adb_de_project_dev.gold.dim_account"
+    )
+
+    target_table = (
+        "adb_de_project_dev.gold.fact_opportunity"
+    )
+
+    # STEP 1: Create Gold Fact table
+
+    spark.sql(f"""
+        CREATE TABLE IF NOT EXISTS {target_table}
+        (
+            opportunity_sk STRING,
+            opportunity_id STRING,
+            opportunity_name STRING,
+            account_sk STRING,
+            account_id STRING,
+            stage_name STRING,
+            amount DOUBLE,
+            close_date DATE,
+            probability DOUBLE,
+            created_timestamp TIMESTAMP,
+            updated_timestamp TIMESTAMP
+        )
+        USING DELTA
+    """)
+
+    # STEP 2: Prepare Opportunity source data
+    # Join with current Account dimension to get account_sk
+
+    spark.sql(f"""
+        CREATE OR REPLACE TEMP VIEW source_opportunity AS
+
+        SELECT
+            o.Id AS opportunity_id,
+            o.Name AS opportunity_name,
+            a.account_sk,
+            o.AccountId AS account_id,
+            o.StageName AS stage_name,
+            o.Amount AS amount,
+            o.CloseDate AS close_date,
+            o.Probability AS probability
+
+        FROM {source_table} o
+
+        LEFT JOIN {account_table} a
+            ON o.AccountId = a.account_id
+            AND a.is_current = TRUE
+
+        WHERE o.Id IS NOT NULL
+    """)
+
+    # STEP 3: Validate duplicate Opportunity IDs
+
+    duplicate_count = spark.sql("""
+        SELECT COUNT(*) AS duplicate_count
+
+        FROM (
+            SELECT opportunity_id
+            FROM source_opportunity
+            GROUP BY opportunity_id
+            HAVING COUNT(*) > 1
+        )
+    """).first()["duplicate_count"]
+
+    if duplicate_count > 0:
+        raise ValueError(
+            f"Found {duplicate_count} duplicate Opportunity IDs."
+        )
+
+    # STEP 4: Check missing Account dimension references
+
+    missing_account_count = spark.sql("""
+        SELECT COUNT(*) AS missing_count
+        FROM source_opportunity
+        WHERE account_sk IS NULL
+    """).first()["missing_count"]
+
+    if missing_account_count > 0:
+        raise ValueError(
+            f"Found {missing_account_count} opportunities "
+            "without a matching current Account dimension."
+        )
+
+    # STEP 5: Merge Opportunity records into Gold
+
+    spark.sql(f"""
+        MERGE INTO {target_table} AS target
+
+        USING source_opportunity AS source
+
+        ON target.opportunity_id = source.opportunity_id
+
+        WHEN MATCHED AND (
+            NOT (target.opportunity_name <=> source.opportunity_name)
+            OR NOT (target.account_sk <=> source.account_sk)
+            OR NOT (target.account_id <=> source.account_id)
+            OR NOT (target.stage_name <=> source.stage_name)
+            OR NOT (target.amount <=> source.amount)
+            OR NOT (target.close_date <=> source.close_date)
+            OR NOT (target.probability <=> source.probability)
+        )
+
+        THEN UPDATE SET
+
+            target.opportunity_name = source.opportunity_name,
+            target.account_sk = source.account_sk,
+            target.account_id = source.account_id,
+            target.stage_name = source.stage_name,
+            target.amount = source.amount,
+            target.close_date = source.close_date,
+            target.probability = source.probability,
+            target.updated_timestamp = current_timestamp()
+
+        WHEN NOT MATCHED THEN INSERT
+        (
+            opportunity_sk,
+            opportunity_id,
+            opportunity_name,
+            account_sk,
+            account_id,
+            stage_name,
+            amount,
+            close_date,
+            probability,
+            created_timestamp,
+            updated_timestamp
+        )
+
+        VALUES
+        (
+            sha2(source.opportunity_id, 256),
+            source.opportunity_id,
+            source.opportunity_name,
+            source.account_sk,
+            source.account_id,
+            source.stage_name,
+            source.amount,
+            source.close_date,
+            source.probability,
+            current_timestamp(),
+            current_timestamp()
+        )
+    """)
+
+    print("Gold Fact Opportunity processing completed successfully.")
+
+
+# STEP 6: Validate Fact Opportunity
+
+def validate_fact_opportunity(spark: SparkSession):
+
+    spark.sql("""
+        SELECT
+            opportunity_id,
+            opportunity_name,
+            account_id,
+            account_sk,
+            stage_name,
+            amount,
+            close_date,
+            probability
+        FROM adb_de_project_dev.gold.fact_opportunity
+        ORDER BY opportunity_name
+    """).show(truncate=False)
