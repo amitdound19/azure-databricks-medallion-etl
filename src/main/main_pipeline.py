@@ -2,12 +2,16 @@
 import argparse
 import logging
 import sys
-import traceback
 from pathlib import Path
 from typing import Any
 
-from pyspark.sql.functions import col, current_timestamp, to_timestamp
+from pyspark.sql.functions import (
+    col,
+    current_timestamp,
+    to_timestamp
+)
 from delta.tables import DeltaTable
+
 
 # ---------------------------------------------------------
 # PROJECT PATH
@@ -108,6 +112,55 @@ def validate_pipeline_result(
         )
 
     logger.info("%s validation successful.", stage_name)
+
+
+# ---------------------------------------------------------
+# VALIDATE RAW INGESTION RESULT
+# ---------------------------------------------------------
+
+def validate_raw_result(
+    raw_result: dict[str, Any]
+) -> None:
+
+    if not isinstance(raw_result, dict):
+        raise RuntimeError(
+            "Raw ingestion returned an invalid result."
+        )
+
+    required_keys = {
+        "run_id",
+        "objects",
+        "total_records"
+    }
+
+    if not required_keys.issubset(raw_result.keys()):
+        raise RuntimeError(
+            "Raw ingestion returned an incomplete result. "
+            "Watermark not updated."
+        )
+
+    if not isinstance(raw_result["objects"], dict):
+        raise RuntimeError(
+            "Raw ingestion returned invalid object details. "
+            "Watermark not updated."
+        )
+
+    for object_name, details in raw_result["objects"].items():
+
+        if not isinstance(details, dict):
+            raise RuntimeError(
+                f"Invalid ingestion result for {object_name}."
+            )
+
+        if details.get("status") not in {"SUCCESS", "SKIPPED"}:
+            raise RuntimeError(
+                f"Raw ingestion failed for {object_name}. "
+                "Watermark not updated."
+            )
+
+    logger.info(
+        "Raw ingestion result validation successful."
+    )
 
 
 # ---------------------------------------------------------
@@ -272,15 +325,7 @@ def run_pipeline(environment: str) -> None:
         raw_base_path=RAW_BASE_PATH
     )
 
-    if not isinstance(raw_result, dict):
-        raise RuntimeError(
-            "Raw ingestion returned an invalid result."
-        )
-
-    if raw_result.get("status") != "SUCCESS":
-        raise RuntimeError(
-            "Raw ingestion failed. Watermark not updated."
-        )
+    validate_raw_result(raw_result)
 
     logger.info(
         "Raw ingestion successful. Run ID: %s",
@@ -420,7 +465,6 @@ def main() -> None:
         logger.exception(
             "SALESFORCE PIPELINE EXECUTION FAILED"
         )
-
         raise
 
 
