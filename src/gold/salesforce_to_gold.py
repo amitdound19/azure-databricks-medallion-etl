@@ -12,9 +12,7 @@ TARGET_TABLE = f"{CATALOG_NAME}.{GOLD_SCHEMA}.dim_account"
 
 def create_dim_account_scd2(spark: SparkSession):
 
-    # --------------------------------------------------
     # STEP 1: Create Gold dimension table
-    # --------------------------------------------------
 
     spark.sql(f"""
         CREATE TABLE IF NOT EXISTS {TARGET_TABLE}
@@ -36,9 +34,7 @@ def create_dim_account_scd2(spark: SparkSession):
         USING DELTA
     """)
 
-    # --------------------------------------------------
-    # STEP 2: Prepare source Account records
-    # --------------------------------------------------
+    # STEP 2: Prepare source records
 
     spark.sql(f"""
         CREATE OR REPLACE TEMP VIEW source_account AS
@@ -59,76 +55,47 @@ def create_dim_account_scd2(spark: SparkSession):
           AND SystemModstamp IS NOT NULL
     """)
 
-    # --------------------------------------------------
-    # STEP 3: Identify new and changed records
-    # --------------------------------------------------
+    # STEP 3: Check for duplicate source account IDs
 
-    spark.sql(f"""
-        CREATE OR REPLACE TEMP VIEW scd2_merge_source AS
+    duplicate_count = spark.sql("""
+        SELECT COUNT(*) AS duplicate_count
+        FROM (
+            SELECT account_id
+            FROM source_account
+            GROUP BY account_id
+            HAVING COUNT(*) > 1
+        )
+    """).first()["duplicate_count"]
 
-        SELECT
-            source.*
+    if duplicate_count > 0:
+        raise ValueError(
+            f"Source contains {duplicate_count} duplicate account IDs."
+        )
 
-        FROM source_account source
-
-        LEFT JOIN {TARGET_TABLE} target
-            ON source.account_id = target.account_id
-            AND target.is_current = TRUE
-
-        WHERE
-            target.account_id IS NULL
-
-            OR (
-                source.effective_start_timestamp >
-                target.effective_start_timestamp
-
-                AND (
-                    NOT (source.account_name <=> target.account_name)
-                    OR NOT (source.industry <=> target.industry)
-                    OR NOT (source.phone <=> target.phone)
-                    OR NOT (source.website <=> target.website)
-                    OR NOT (source.annual_revenue <=> target.annual_revenue)
-                    OR NOT (source.billing_city <=> target.billing_city)
-                )
-            )
-    """)
-
-    # --------------------------------------------------
-    # STEP 4: Create EXPIRE and INSERT staging records
-    # --------------------------------------------------
-
-    spark.sql("""
-        CREATE OR REPLACE TEMP VIEW scd2_actions AS
-
-        -- Expire existing current records
-        SELECT
-            'EXPIRE' AS action_type,
-            source.*
-        FROM scd2_merge_source source
-
-        UNION ALL
-
-        -- Insert new records and new versions
-        SELECT
-            'INSERT' AS action_type,
-            source.*
-        FROM scd2_merge_source source
-    """)
-
-    # --------------------------------------------------
-    # STEP 5: Apply SCD Type 2 using MERGE INTO
-    # --------------------------------------------------
+    # STEP 4: Expire changed current records
 
     spark.sql(f"""
         MERGE INTO {TARGET_TABLE} AS target
 
-        USING scd2_actions AS source
+        USING source_account AS source
 
         ON target.account_id = source.account_id
            AND target.is_current = TRUE
-           AND source.action_type = 'EXPIRE'
 
-        WHEN MATCHED THEN UPDATE SET
+        WHEN MATCHED AND
+        source.effective_start_timestamp >
+            target.effective_start_timestamp
+
+        AND (
+            NOT (source.account_name <=> target.account_name)
+            OR NOT (source.industry <=> target.industry)
+            OR NOT (source.phone <=> target.phone)
+            OR NOT (source.website <=> target.website)
+            OR NOT (source.annual_revenue <=> target.annual_revenue)
+            OR NOT (source.billing_city <=> target.billing_city)
+        )
+
+        THEN UPDATE SET
 
             target.effective_end_timestamp =
                 source.effective_start_timestamp,
@@ -136,11 +103,19 @@ def create_dim_account_scd2(spark: SparkSession):
             target.is_current = FALSE,
 
             target.updated_timestamp = current_timestamp()
+    """)
 
-        WHEN NOT MATCHED
-             AND source.action_type = 'INSERT'
+    # STEP 5: Insert new accounts and changed versions
 
-        THEN INSERT
+    spark.sql(f"""
+        MERGE INTO {TARGET_TABLE} AS target
+
+        USING source_account AS source
+
+        ON target.account_id = source.account_id
+           AND target.is_current = TRUE
+
+        WHEN NOT MATCHED THEN INSERT
         (
             account_sk,
             account_id,
@@ -189,10 +164,6 @@ def create_dim_account_scd2(spark: SparkSession):
 
     print("Gold Account SCD Type 2 processing completed successfully.")
 
-
-# --------------------------------------------------
-# STEP 6: Validation function
-# --------------------------------------------------
 
 def validate_dim_account_scd2(spark: SparkSession):
 
