@@ -2,27 +2,46 @@
 import argparse
 import logging
 import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
 from pyspark.sql.functions import col, current_timestamp, to_timestamp
 from delta.tables import DeltaTable
 
-# Make the repository root available for project imports.
+# ---------------------------------------------------------
+# PROJECT PATH
+# ---------------------------------------------------------
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+
+# ---------------------------------------------------------
+# DATABRICKS RUNTIME
+# ---------------------------------------------------------
+
+from databricks.sdk.runtime import spark, dbutils
+
+
+# ---------------------------------------------------------
+# PROJECT MODULES
+# ---------------------------------------------------------
+
 from src.ingestion.salesforce_raw_ingestion import (
     run_salesforce_raw_ingestion
 )
+
 from src.bronze.salesforce_to_bronze import (
     run_salesforce_bronze_pipeline
 )
+
 from src.silver.salesforce_to_silver import (
     run_salesforce_silver_pipeline
 )
+
 from src.gold.salesforce_to_gold import (
     create_dim_account_scd2,
     validate_dim_account_scd2,
@@ -33,9 +52,6 @@ from src.gold.salesforce_to_gold import (
     create_sales_aggregation,
     validate_sales_aggregation
 )
-
-# Databricks runtime provides these in a Databricks Python task.
-from databricks.sdk.runtime import spark, dbutils
 
 
 # ---------------------------------------------------------
@@ -68,7 +84,30 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s - %(message)s"
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("salesforce_incremental_pipeline")
+
+
+# ---------------------------------------------------------
+# VALIDATE PIPELINE RESULT
+# ---------------------------------------------------------
+
+def validate_pipeline_result(
+    result: dict[str, Any],
+    stage_name: str
+) -> None:
+
+    if not isinstance(result, dict):
+        raise RuntimeError(
+            f"{stage_name} returned an invalid result."
+        )
+
+    if result.get("status") != "SUCCESS":
+        raise RuntimeError(
+            f"{stage_name} did not complete successfully. "
+            f"Status: {result.get('status', 'MISSING')}"
+        )
+
+    logger.info("%s validation successful.", stage_name)
 
 
 # ---------------------------------------------------------
@@ -79,40 +118,47 @@ def update_salesforce_watermarks(
     spark: Any,
     raw_result: dict[str, Any]
 ) -> None:
-    """
-    Advance watermarks only for objects with successfully
-    extracted records, after all pipeline layers succeed.
-    """
+
+    logger.info("Starting watermark update.")
 
     watermark_records = []
 
     for object_name, details in raw_result["objects"].items():
 
         if (
-            details["status"] == "SUCCESS"
-            and details["record_count"] > 0
+            details.get("status") == "SUCCESS"
+            and details.get("record_count", 0) > 0
         ):
+
             max_timestamp = details.get(
                 "max_systemmodstamp"
             )
 
             if not max_timestamp:
                 raise ValueError(
-                    f"Missing SystemModstamp for {object_name}"
+                    f"Missing SystemModstamp for {object_name}."
                 )
 
-            watermark_records.append((
-                "Salesforce",
-                object_name,
-                max_timestamp,
-                raw_result["run_id"]
-            ))
+            watermark_records.append(
+                (
+                    "Salesforce",
+                    object_name,
+                    max_timestamp,
+                    raw_result["run_id"]
+                )
+            )
 
     if not watermark_records:
         logger.info(
-            "No new Salesforce records. Watermarks unchanged."
+            "No new Salesforce records. "
+            "Existing watermarks remain unchanged."
         )
         return
+
+    logger.info(
+        "Preparing watermark updates for %s objects.",
+        len(watermark_records)
+    )
 
     source_df = spark.createDataFrame(
         watermark_records,
@@ -142,9 +188,9 @@ def update_salesforce_watermarks(
         col("last_successful_systemmodstamp").isNull()
     ).count()
 
-    if invalid_count:
+    if invalid_count > 0:
         raise ValueError(
-            "Invalid watermark timestamp found."
+            "Invalid watermark timestamp detected."
         )
 
     target = DeltaTable.forName(
@@ -190,7 +236,9 @@ def update_salesforce_watermarks(
         .execute()
     )
 
-    logger.info("Salesforce watermarks updated successfully.")
+    logger.info(
+        "Watermark update completed successfully."
+    )
 
 
 # ---------------------------------------------------------
@@ -198,26 +246,24 @@ def update_salesforce_watermarks(
 # ---------------------------------------------------------
 
 def run_pipeline(environment: str) -> None:
-    """
-    Execute the complete Salesforce incremental pipeline.
-
-    Sequence:
-    Raw -> Bronze -> Silver -> Gold -> Watermark
-    """
 
     if environment != "dev":
         raise ValueError(
-            "Only the dev environment is configured currently. "
-            "Configure production settings before running prod."
+            "Only dev environment is configured. "
+            "Production configuration is not available yet."
         )
 
-    logger.info(
-        "Salesforce incremental pipeline started. Environment: %s",
-        environment
-    )
+    logger.info("=" * 60)
+    logger.info("SALESFORCE INCREMENTAL PIPELINE STARTED")
+    logger.info("Environment: %s", environment)
+    logger.info("Catalog: %s", CATALOG_NAME)
+    logger.info("=" * 60)
 
-    # STEP 1: Salesforce -> Raw
-    logger.info("STEP 1: Starting Raw ingestion.")
+    # -----------------------------------------------------
+    # STEP 1: RAW INGESTION
+    # -----------------------------------------------------
+
+    logger.info("STEP 1: Starting Salesforce Raw ingestion.")
 
     raw_result = run_salesforce_raw_ingestion(
         spark=spark,
@@ -226,13 +272,30 @@ def run_pipeline(environment: str) -> None:
         raw_base_path=RAW_BASE_PATH
     )
 
+    if not isinstance(raw_result, dict):
+        raise RuntimeError(
+            "Raw ingestion returned an invalid result."
+        )
+
+    if raw_result.get("status") != "SUCCESS":
+        raise RuntimeError(
+            "Raw ingestion failed. Watermark not updated."
+        )
+
     logger.info(
-        "Raw ingestion completed. Run ID: %s, Records: %s",
-        raw_result["run_id"],
-        raw_result["total_records"]
+        "Raw ingestion successful. Run ID: %s",
+        raw_result.get("run_id")
     )
 
-    # STEP 2: Raw -> Bronze
+    logger.info(
+        "Raw records extracted: %s",
+        raw_result.get("total_records")
+    )
+
+    # -----------------------------------------------------
+    # STEP 2: BRONZE
+    # -----------------------------------------------------
+
     logger.info("STEP 2: Starting Bronze processing.")
 
     bronze_result = run_salesforce_bronze_pipeline(
@@ -242,68 +305,101 @@ def run_pipeline(environment: str) -> None:
         ingestion_result=raw_result
     )
 
-    if bronze_result["status"] != "SUCCESS":
-        raise RuntimeError(
-            "Bronze pipeline failed. Watermark not updated."
-        )
+    validate_pipeline_result(
+        bronze_result,
+        "Bronze pipeline"
+    )
 
     logger.info(
         "Bronze processing completed. Records: %s",
-        bronze_result["total_records"]
+        bronze_result.get("total_records")
     )
 
-    # STEP 3: Bronze -> Silver
+    # -----------------------------------------------------
+    # STEP 3: SILVER
+    # -----------------------------------------------------
+
     logger.info("STEP 3: Starting Silver processing.")
 
     silver_result = run_salesforce_silver_pipeline(
         spark=spark
     )
 
-    if silver_result["status"] != "SUCCESS":
-        raise RuntimeError(
-            "Silver pipeline failed. Watermark not updated."
-        )
+    validate_pipeline_result(
+        silver_result,
+        "Silver pipeline"
+    )
 
     logger.info(
         "Silver processing completed. Records: %s",
-        silver_result["total_silver_records"]
+        silver_result.get("total_silver_records")
     )
 
-    # STEP 4: Silver -> Gold
+    # -----------------------------------------------------
+    # STEP 4: GOLD
+    # -----------------------------------------------------
+
     logger.info("STEP 4: Starting Gold processing.")
+
+    logger.info("Creating Account SCD Type 2 dimension.")
 
     create_dim_account_scd2(spark)
     validate_dim_account_scd2(spark)
 
+    logger.info("Account dimension completed.")
+
+    logger.info("Creating Contact dimension.")
+
     create_dim_contact(spark)
     validate_dim_contact(spark)
+
+    logger.info("Contact dimension completed.")
+
+    logger.info("Creating Opportunity fact table.")
 
     create_fact_opportunity(spark)
     validate_fact_opportunity(spark)
 
+    logger.info("Opportunity fact completed.")
+
+    logger.info("Creating Sales aggregation.")
+
     create_sales_aggregation(spark)
     validate_sales_aggregation(spark)
 
-    logger.info("Gold processing completed successfully.")
+    logger.info(
+        "Gold processing completed successfully."
+    )
 
-    # STEP 5: Update watermarks only after all layers succeed.
-    logger.info("STEP 5: Updating Salesforce watermarks.")
+    # -----------------------------------------------------
+    # STEP 5: WATERMARK
+    # -----------------------------------------------------
+
+    logger.info(
+        "STEP 5: Updating Salesforce watermarks."
+    )
 
     update_salesforce_watermarks(
         spark=spark,
         raw_result=raw_result
     )
 
-    logger.info(
-        "Salesforce incremental pipeline completed successfully."
-    )
+    # -----------------------------------------------------
+    # COMPLETED
+    # -----------------------------------------------------
+
+    logger.info("=" * 60)
+    logger.info("SALESFORCE INCREMENTAL PIPELINE COMPLETED")
+    logger.info("Environment: %s", environment)
+    logger.info("Run ID: %s", raw_result.get("run_id"))
+    logger.info("=" * 60)
 
 
 # ---------------------------------------------------------
 # ENTRY POINT
 # ---------------------------------------------------------
 
-if __name__ == "__main__":
+def main() -> None:
 
     parser = argparse.ArgumentParser(
         description="Salesforce Incremental Medallion ETL"
@@ -317,6 +413,16 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    run_pipeline(
-        environment=args.environment
-    )
+    try:
+        run_pipeline(args.environment)
+
+    except Exception:
+        logger.exception(
+            "SALESFORCE PIPELINE EXECUTION FAILED"
+        )
+
+        raise
+
+
+if __name__ == "__main__":
+    main()
