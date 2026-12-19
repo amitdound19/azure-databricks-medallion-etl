@@ -1,6 +1,5 @@
 
 import logging
-from datetime import datetime, timezone
 from typing import Any
 
 from pyspark.sql import DataFrame, SparkSession
@@ -13,6 +12,7 @@ logger = logging.getLogger(__name__)
 # Unity Catalog configuration
 CATALOG_NAME = "adb_de_project_dev"
 BRONZE_SCHEMA = "bronze"
+
 
 # Salesforce object to Bronze table mapping
 SALESFORCE_OBJECTS = {
@@ -30,7 +30,7 @@ def read_raw_json(
     Read original Salesforce JSON Lines files from ADLS Gen2.
     """
 
-    logger.info("Reading Raw data from ADLS Gen2")
+    logger.info("Reading Raw data from ADLS Gen2: %s", raw_path)
 
     raw_df = spark.read.json(raw_path)
 
@@ -99,7 +99,10 @@ def process_salesforce_object(
             f"Unsupported Salesforce object: {object_name}"
         )
 
-    logger.info("Starting Bronze processing for %s", object_name)
+    logger.info(
+        "Starting Bronze processing for %s",
+        object_name
+    )
 
     # Step 1: Read original JSON records
     raw_df = read_raw_json(
@@ -110,9 +113,21 @@ def process_salesforce_object(
     source_count = raw_df.count()
 
     if source_count == 0:
-        raise ValueError(
-            f"No records found for {object_name}"
+        logger.info(
+            "No new records found for %s. Skipping Bronze write.",
+            object_name
         )
+
+        return {
+            "object_name": object_name,
+            "table_name": (
+                f"{CATALOG_NAME}.{BRONZE_SCHEMA}."
+                f"{SALESFORCE_OBJECTS[object_name]}"
+            ),
+            "source_count": 0,
+            "written_count": 0,
+            "status": "SKIPPED"
+        }
 
     # Step 2: Add technical metadata
     bronze_df = add_bronze_metadata(
@@ -129,7 +144,7 @@ def process_salesforce_object(
         table_name=table_name
     )
 
-    # Step 4: Validate the written records for this run
+    # Step 4: Validate records written for this run
     full_table_name = (
         f"{CATALOG_NAME}.{BRONZE_SCHEMA}.{table_name}"
     )
@@ -164,19 +179,50 @@ def process_salesforce_object(
 def run_salesforce_bronze_pipeline(
     spark: SparkSession,
     raw_base_path: str,
-    raw_run_id: str
+    raw_run_id: str,
+    ingestion_result: dict[str, Any]
 ) -> dict[str, Any]:
     """
-    Execute Raw-to-Bronze processing for all Salesforce objects.
+    Execute Raw-to-Bronze processing only for Salesforce
+    objects successfully written by the Raw ingestion pipeline.
     """
 
     logger.info("Salesforce Bronze pipeline started")
 
-    ingestion_date = raw_run_id[:8]
+    if not ingestion_result:
+        raise ValueError(
+            "Raw ingestion result is required for Bronze processing."
+        )
+
+    raw_objects = ingestion_result.get("objects", {})
 
     results = {}
 
+    ingestion_date = raw_run_id[:8]
+
     for object_name in SALESFORCE_OBJECTS:
+
+        raw_object_result = raw_objects.get(object_name)
+
+        # Skip objects that were not successfully written to Raw
+        if (
+            not raw_object_result
+            or raw_object_result.get("status") != "SUCCESS"
+            or raw_object_result.get("record_count", 0) == 0
+        ):
+            logger.info(
+                "Skipping %s because no new Raw records were written.",
+                object_name
+            )
+
+            results[object_name] = {
+                "object_name": object_name,
+                "source_count": 0,
+                "written_count": 0,
+                "status": "SKIPPED"
+            }
+
+            continue
 
         raw_path = (
             f"{raw_base_path.rstrip('/')}/{object_name}/"
@@ -198,6 +244,17 @@ def run_salesforce_bronze_pipeline(
         for item in results.values()
     )
 
+    failed_objects = [
+        name
+        for name, item in results.items()
+        if item["status"] != "SUCCESS"
+        and item["status"] != "SKIPPED"
+    ]
+
+    pipeline_status = (
+        "FAILED" if failed_objects else "SUCCESS"
+    )
+
     logger.info(
         "Salesforce Bronze pipeline completed. Total: %s",
         total_records
@@ -207,5 +264,5 @@ def run_salesforce_bronze_pipeline(
         "raw_run_id": raw_run_id,
         "total_records": total_records,
         "objects": results,
-        "status": "SUCCESS"
+        "status": pipeline_status
     }
