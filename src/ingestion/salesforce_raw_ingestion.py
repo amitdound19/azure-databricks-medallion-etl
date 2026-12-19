@@ -149,7 +149,7 @@ def write_salesforce_raw_data(
         # Fail instead of overwriting an existing ingestion.
         json_df.write \
             .format("text") \
-            .mode("errorifexists") \
+            .mode("append") \
             .save(target_path)
 
         ingestion_results[object_name] = {
