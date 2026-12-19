@@ -1,0 +1,30 @@
+
+resources:
+  jobs:
+    salesforce_incremental_etl:
+      name: Salesforce Incremental Medallion ETL - ${bundle.target}
+
+      description: >
+        Incrementally extract Salesforce data and process it
+        through Raw, Bronze, Silver and Gold layers.
+        Update watermarks only after successful processing.
+
+      tasks:
+        - task_key: run_salesforce_incremental_pipeline
+
+          spark_python_task:
+            python_file: ../src/main/main_pipeline.py
+            source: WORKSPACE
+            parameters:
+              - "--environment"
+              - "${bundle.target}"
+
+          environment_key: default
+
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "2"
+            dependencies:
+              - requests
+              - delta-spark

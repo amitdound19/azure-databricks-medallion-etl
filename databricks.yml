@@ -1,0 +1,36 @@
+
+bundle:
+  name: azure-databricks-medallion-etl
+
+include:
+  - resources/*.yml
+
+sync:
+  include:
+    - src/**
+    - config/**
+
+variables:
+  catalog:
+    description: Unity Catalog name
+    default: adb_de_project_dev
+
+targets:
+  dev:
+    mode: development
+    default: true
+
+    workspace:
+      host: https://adb-7405610706102327.7.azuredatabricks.net
+
+    variables:
+      catalog: adb_de_project_dev
+
+  prod:
+    mode: production
+
+    workspace:
+      host: ${var.prod_workspace_host}
+
+    variables:
+      catalog: adb_de_project_prod
