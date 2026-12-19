@@ -178,3 +178,132 @@ def validate_dim_account_scd2(spark: SparkSession):
         FROM {TARGET_TABLE}
         ORDER BY account_name, effective_start_timestamp
     """).show(truncate=False)
+
+
+
+def create_dim_contact(spark: SparkSession):
+
+    source_table = (
+        "adb_de_project_dev.silver.salesforce_contact"
+    )
+
+    target_table = (
+        "adb_de_project_dev.gold.dim_contact"
+    )
+
+    # STEP 1: Create Gold Contact dimension
+
+    spark.sql(f"""
+        CREATE TABLE IF NOT EXISTS {target_table}
+        (
+            contact_sk STRING,
+            contact_id STRING,
+            first_name STRING,
+            last_name STRING,
+            email STRING,
+            phone STRING,
+            account_id STRING,
+            created_timestamp TIMESTAMP,
+            updated_timestamp TIMESTAMP
+        )
+        USING DELTA
+    """)
+
+    # STEP 2: Prepare source records
+
+    spark.sql(f"""
+        CREATE OR REPLACE TEMP VIEW source_contact AS
+
+        SELECT
+            Id AS contact_id,
+            FirstName AS first_name,
+            LastName AS last_name,
+            Email AS email,
+            Phone AS phone,
+            AccountId AS account_id
+
+        FROM {source_table}
+
+        WHERE Id IS NOT NULL
+    """)
+
+    # STEP 3: Remove duplicate source IDs
+
+    duplicate_count = spark.sql("""
+        SELECT COUNT(*) AS duplicate_count
+        FROM (
+            SELECT contact_id
+            FROM source_contact
+            GROUP BY contact_id
+            HAVING COUNT(*) > 1
+        )
+    """).first()["duplicate_count"]
+
+    if duplicate_count > 0:
+        raise ValueError(
+            f"Found {duplicate_count} duplicate Contact IDs."
+        )
+
+    # STEP 4: Apply SCD Type 1 using MERGE INTO
+
+    spark.sql(f"""
+        MERGE INTO {target_table} AS target
+
+        USING source_contact AS source
+
+        ON target.contact_id = source.contact_id
+
+        WHEN MATCHED AND (
+            NOT (target.first_name <=> source.first_name)
+            OR NOT (target.last_name <=> source.last_name)
+            OR NOT (target.email <=> source.email)
+            OR NOT (target.phone <=> source.phone)
+            OR NOT (target.account_id <=> source.account_id)
+        )
+
+        THEN UPDATE SET
+
+            target.first_name = source.first_name,
+            target.last_name = source.last_name,
+            target.email = source.email,
+            target.phone = source.phone,
+            target.account_id = source.account_id,
+            target.updated_timestamp = current_timestamp()
+
+        WHEN NOT MATCHED THEN INSERT
+        (
+            contact_sk,
+            contact_id,
+            first_name,
+            last_name,
+            email,
+            phone,
+            account_id,
+            created_timestamp,
+            updated_timestamp
+        )
+
+        VALUES
+        (
+            sha2(source.contact_id, 256),
+            source.contact_id,
+            source.first_name,
+            source.last_name,
+            source.email,
+            source.phone,
+            source.account_id,
+            current_timestamp(),
+            current_timestamp()
+        )
+    """)
+
+    print("Gold Contact SCD Type 1 processing completed successfully.")
+
+
+def validate_dim_contact(spark: SparkSession):
+
+    spark.sql("""
+        SELECT *
+        FROM adb_de_project_dev.gold.dim_contact
+        ORDER BY last_name
+    """).show(truncate=False)
