@@ -14,10 +14,87 @@ from delta.tables import DeltaTable
 
 
 # ---------------------------------------------------------
-# PROJECT PATH
+# PROJECT PATH - SERVERLESS COMPATIBLE
 # ---------------------------------------------------------
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+def find_project_root() -> Path:
+    """
+    Find the repository root without depending on __file__.
+
+    Supports local execution and Databricks Serverless
+    spark_python_task execution.
+    """
+
+    candidates = []
+
+    # 1. Use __file__ when available.
+    script_file = globals().get("__file__")
+
+    if script_file:
+        try:
+            candidates.append(Path(script_file).resolve())
+        except (OSError, RuntimeError):
+            pass
+
+    # 2. Check the script argument.
+    if sys.argv and sys.argv[0]:
+        try:
+            candidates.append(Path(sys.argv[0]).resolve())
+        except (OSError, RuntimeError):
+            pass
+
+    # 3. Check the current working directory.
+    try:
+        candidates.append(Path.cwd().resolve())
+    except (OSError, RuntimeError):
+        pass
+
+    # 4. Check Python import paths.
+    for entry in sys.path:
+        if entry:
+            try:
+                candidates.append(Path(entry).resolve())
+            except (OSError, RuntimeError):
+                continue
+
+    # Search each candidate and its parent directories.
+    checked_paths = set()
+
+    for candidate in candidates:
+
+        search_path = (
+            candidate if candidate.is_dir()
+            else candidate.parent
+        )
+
+        for possible_root in (
+            search_path,
+            *search_path.parents
+        ):
+
+            if possible_root in checked_paths:
+                continue
+
+            checked_paths.add(possible_root)
+
+            ingestion_file = (
+                possible_root
+                / "src"
+                / "ingestion"
+                / "salesforce_raw_ingestion.py"
+            )
+
+            if ingestion_file.is_file():
+                return possible_root
+
+    raise RuntimeError(
+        "Unable to locate the project root. "
+        "Expected src/ingestion/salesforce_raw_ingestion.py "
+        "in the project directory or its parent directories."
+    )
+
+
+PROJECT_ROOT = find_project_root()
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -89,6 +166,8 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger("salesforce_incremental_pipeline")
+
+logger.info("Project root detected: %s", PROJECT_ROOT)
 
 
 # ---------------------------------------------------------
@@ -310,6 +389,7 @@ def run_pipeline(environment: str) -> None:
     logger.info("SALESFORCE INCREMENTAL PIPELINE STARTED")
     logger.info("Environment: %s", environment)
     logger.info("Catalog: %s", CATALOG_NAME)
+    logger.info("Project root: %s", PROJECT_ROOT)
     logger.info("=" * 60)
 
     # -----------------------------------------------------
