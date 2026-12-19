@@ -11,14 +11,12 @@ resources:
 
       tasks:
         - task_key: run_salesforce_incremental_pipeline
-
           spark_python_task:
             python_file: ../src/main/main_pipeline.py
             source: WORKSPACE
             parameters:
               - "--environment"
               - "${bundle.target}"
-
           environment_key: default
 
       environments:
@@ -28,3 +26,18 @@ resources:
             dependencies:
               - requests
               - delta-spark
+
+    serverless_smoke_test:
+      name: Serverless Smoke Test - ${bundle.target}
+
+      tasks:
+        - task_key: test_serverless_python
+          spark_python_task:
+            python_file: ../tests/serverless_smoke_test.py
+            source: WORKSPACE
+          environment_key: default
+
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "2"
