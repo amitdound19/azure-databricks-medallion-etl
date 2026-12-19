@@ -483,3 +483,94 @@ def validate_fact_opportunity(spark: SparkSession):
         FROM adb_de_project_dev.gold.fact_opportunity
         ORDER BY opportunity_name
     """).show(truncate=False)
+
+
+
+def create_sales_aggregation(spark: SparkSession):
+
+    fact_table = (
+        "adb_de_project_dev.gold.fact_opportunity"
+    )
+
+    account_table = (
+        "adb_de_project_dev.gold.dim_account"
+    )
+
+    target_table = (
+        "adb_de_project_dev.gold.sales_aggregation"
+    )
+
+    # STEP 1: Create account-level sales aggregation
+
+    spark.sql(f"""
+        CREATE OR REPLACE TABLE {target_table}
+        USING DELTA
+        AS
+
+        SELECT
+            'ACCOUNT' AS aggregation_type,
+
+            a.account_id,
+            a.account_name,
+
+            f.stage_name,
+
+            COUNT(f.opportunity_id) AS opportunity_count,
+
+            SUM(f.amount) AS total_opportunity_amount,
+
+            AVG(f.amount) AS average_opportunity_amount,
+
+            current_timestamp() AS aggregation_timestamp
+
+        FROM {fact_table} f
+
+        INNER JOIN {account_table} a
+            ON f.account_id = a.account_id
+            AND a.is_current = TRUE
+
+        GROUP BY
+            a.account_id,
+            a.account_name,
+            f.stage_name
+    """)
+
+    # STEP 2: Add stage-level sales aggregation
+
+    spark.sql(f"""
+        INSERT INTO {target_table}
+
+        SELECT
+            'STAGE' AS aggregation_type,
+
+            CAST(NULL AS STRING) AS account_id,
+
+            CAST(NULL AS STRING) AS account_name,
+
+            stage_name,
+
+            COUNT(opportunity_id) AS opportunity_count,
+
+            SUM(amount) AS total_opportunity_amount,
+
+            AVG(amount) AS average_opportunity_amount,
+
+            current_timestamp() AS aggregation_timestamp
+
+        FROM {fact_table}
+
+        GROUP BY stage_name
+    """)
+
+    print("Gold Sales Aggregation completed successfully.")
+
+
+# STEP 3: Validate sales aggregation
+
+def validate_sales_aggregation(spark: SparkSession):
+
+    spark.sql("""
+        SELECT *
+        FROM adb_de_project_dev.gold.sales_aggregation
+        ORDER BY aggregation_type, account_name, stage_name
+    """).show(truncate=False)
