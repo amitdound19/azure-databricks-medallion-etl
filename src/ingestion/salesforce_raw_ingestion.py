@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 CATALOG_NAME = "adb_de_project_dev"
+
 WATERMARK_TABLE = (
     f"{CATALOG_NAME}.metadata.ingestion_watermark"
 )
@@ -42,6 +43,53 @@ SALESFORCE_QUERIES = {
 }
 
 
+def normalize_timestamp(value: Any) -> datetime:
+    """
+    Convert a datetime or Salesforce timestamp string
+    into a timezone-aware UTC datetime.
+    """
+
+    if isinstance(value, datetime):
+        timestamp = value
+
+    elif isinstance(value, str):
+        timestamp_string = value.strip()
+
+        if timestamp_string.endswith("Z"):
+            timestamp_string = (
+                timestamp_string[:-1] + "+00:00"
+            )
+
+        # Salesforce commonly returns offsets such as +0000.
+        if (
+            len(timestamp_string) >= 5
+            and timestamp_string[-5] in ("+", "-")
+            and timestamp_string[-4:].isdigit()
+        ):
+            timestamp_string = (
+                timestamp_string[:-5]
+                + timestamp_string[-5:-2]
+                + ":"
+                + timestamp_string[-2:]
+            )
+
+        timestamp = datetime.fromisoformat(
+            timestamp_string
+        )
+
+    else:
+        raise ValueError(
+            f"Unsupported timestamp value: {value}"
+        )
+
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(
+            tzinfo=timezone.utc
+        )
+
+    return timestamp.astimezone(timezone.utc)
+
+
 def get_salesforce_api_version(
     instance_url: str,
     access_token: str
@@ -62,7 +110,9 @@ def get_salesforce_api_version(
     versions = response.json()
 
     if not versions:
-        raise ValueError("No Salesforce API versions were returned")
+        raise ValueError(
+            "No Salesforce API versions were returned"
+        )
 
     return versions[-1]["version"]
 
@@ -88,7 +138,8 @@ def get_salesforce_watermarks(
     )
 
     watermarks = {
-        row["object_name"]: row["last_successful_systemmodstamp"]
+        row["object_name"]:
+            row["last_successful_systemmodstamp"]
         for row in rows
     }
 
@@ -104,6 +155,10 @@ def get_salesforce_watermarks(
                 f"Watermark is NULL for Salesforce {object_name}"
             )
 
+        watermarks[object_name] = normalize_timestamp(
+            watermarks[object_name]
+        )
+
     return watermarks
 
 
@@ -115,13 +170,11 @@ def build_incremental_soql(
     Build an incremental SOQL query using SystemModstamp.
 
     A five-minute overlap protects against timestamp-boundary
-    issues. Downstream deduplication handles repeated records.
+    issues. Records are filtered against the original watermark
+    after extraction to avoid repeated processing.
     """
 
-    if watermark.tzinfo is None:
-        watermark = watermark.replace(tzinfo=timezone.utc)
-    else:
-        watermark = watermark.astimezone(timezone.utc)
+    watermark = normalize_timestamp(watermark)
 
     extraction_start = (
         watermark - timedelta(minutes=OVERLAP_MINUTES)
@@ -139,6 +192,50 @@ def build_incremental_soql(
     return incremental_query
 
 
+def filter_new_salesforce_records(
+    records: list[dict[str, Any]],
+    watermark: datetime,
+    object_name: str
+) -> list[dict[str, Any]]:
+    """
+    Keep only records with SystemModstamp strictly
+    greater than the previously successful watermark.
+    """
+
+    watermark = normalize_timestamp(watermark)
+
+    new_records = []
+
+    for record in records:
+
+        record_timestamp = record.get("SystemModstamp")
+
+        if record_timestamp is None:
+            raise ValueError(
+                f"{object_name} record is missing SystemModstamp. "
+                "Cannot safely apply incremental filtering."
+            )
+
+        record_timestamp = normalize_timestamp(
+            record_timestamp
+        )
+
+        if record_timestamp > watermark:
+            new_records.append(record)
+
+    logger.info(
+        "%s overlap filtering completed. "
+        "Salesforce returned: %s, New records: %s, "
+        "Previously processed records: %s",
+        object_name,
+        len(records),
+        len(new_records),
+        len(records) - len(new_records)
+    )
+
+    return new_records
+
+
 def extract_salesforce_objects(
     salesforce_auth: dict[str, str],
     watermarks: dict[str, datetime],
@@ -147,6 +244,9 @@ def extract_salesforce_objects(
     """
     Incrementally extract Account, Contact and Opportunity
     records using individual SystemModstamp watermarks.
+
+    Apply five-minute overlap and filter previously processed
+    records before returning the extracted data.
     """
 
     instance_url = salesforce_auth["instance_url"]
@@ -187,12 +287,20 @@ def extract_salesforce_objects(
             soql_query=soql_query
         )
 
-        extracted_data[object_name] = records
+        # Remove records already covered by the watermark.
+        new_records = filter_new_salesforce_records(
+            records=records,
+            watermark=watermark,
+            object_name=object_name
+        )
+
+        extracted_data[object_name] = new_records
 
         logger.info(
-            "%s incremental extraction completed. Records: %s",
+            "%s incremental extraction completed. "
+            "New records: %s",
             object_name,
-            len(records)
+            len(new_records)
         )
 
     return extracted_data
@@ -204,7 +312,7 @@ def write_salesforce_raw_data(
     raw_base_path: str
 ) -> dict[str, Any]:
     """
-    Write incremental Salesforce records as JSON Lines
+    Write genuinely new Salesforce records as JSON Lines
     into ADLS Gen2 Raw layer.
 
     Each ingestion run receives a unique directory.
@@ -250,22 +358,21 @@ def write_salesforce_raw_data(
             f"run_id={run_timestamp}"
         )
 
-        json_df.write \
-            .format("text") \
-            .mode("append") \
+        (
+            json_df.write
+            .format("text")
+            .mode("append")
             .save(target_path)
+        )
 
         systemmodstamp_values = [
-            record["SystemModstamp"]
+            normalize_timestamp(record["SystemModstamp"])
             for record in records
-            if record.get("SystemModstamp") is not None
         ]
 
-        max_systemmodstamp = (
-            max(systemmodstamp_values)
-            if systemmodstamp_values
-            else None
-        )
+        max_systemmodstamp = max(
+            systemmodstamp_values
+        ).strftime("%Y-%m-%dT%H:%M:%S.%f%z")
 
         ingestion_results[object_name] = {
             "record_count": len(records),
@@ -309,18 +416,15 @@ def run_salesforce_raw_ingestion(
     )
 
     # STEP 1: Read existing watermarks.
-
     watermarks = get_salesforce_watermarks(spark)
 
     # STEP 2: Authenticate with Salesforce.
-
     salesforce_auth = get_salesforce_access_token(
         dbutils=dbutils,
         login_url=login_url
     )
 
-    # STEP 3: Extract only changed records.
-
+    # STEP 3: Extract only genuinely new records.
     salesforce_data = extract_salesforce_objects(
         salesforce_auth=salesforce_auth,
         watermarks=watermarks,
@@ -328,7 +432,7 @@ def run_salesforce_raw_ingestion(
     )
 
     # STEP 4: Write incremental records into ADLS Raw.
-
+    
     ingestion_result = write_salesforce_raw_data(
         spark=spark,
         salesforce_data=salesforce_data,
