@@ -1,7 +1,7 @@
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any
 
 import requests
@@ -11,6 +11,14 @@ from src.ingestion.api_extraction import extract_salesforce_records
 
 
 logger = logging.getLogger(__name__)
+
+
+CATALOG_NAME = "adb_de_project_dev"
+WATERMARK_TABLE = (
+    f"{CATALOG_NAME}.metadata.ingestion_watermark"
+)
+
+OVERLAP_MINUTES = 5
 
 
 SALESFORCE_QUERIES = {
@@ -59,11 +67,87 @@ def get_salesforce_api_version(
     return versions[-1]["version"]
 
 
+def get_salesforce_watermarks(
+    spark: Any
+) -> dict[str, datetime]:
+    """
+    Read the last successfully processed watermark
+    for each Salesforce object.
+    """
+
+    watermark_df = spark.table(WATERMARK_TABLE)
+
+    rows = (
+        watermark_df
+        .filter("source_name = 'Salesforce'")
+        .select(
+            "object_name",
+            "last_successful_systemmodstamp"
+        )
+        .collect()
+    )
+
+    watermarks = {
+        row["object_name"]: row["last_successful_systemmodstamp"]
+        for row in rows
+    }
+
+    for object_name in SALESFORCE_QUERIES:
+
+        if object_name not in watermarks:
+            raise ValueError(
+                f"Watermark not found for Salesforce {object_name}"
+            )
+
+        if watermarks[object_name] is None:
+            raise ValueError(
+                f"Watermark is NULL for Salesforce {object_name}"
+            )
+
+    return watermarks
+
+
+def build_incremental_soql(
+    base_query: str,
+    watermark: datetime
+) -> str:
+    """
+    Build an incremental SOQL query using SystemModstamp.
+
+    A five-minute overlap protects against timestamp-boundary
+    issues. Downstream deduplication handles repeated records.
+    """
+
+    if watermark.tzinfo is None:
+        watermark = watermark.replace(tzinfo=timezone.utc)
+    else:
+        watermark = watermark.astimezone(timezone.utc)
+
+    extraction_start = (
+        watermark - timedelta(minutes=OVERLAP_MINUTES)
+    )
+
+    watermark_string = extraction_start.strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+    incremental_query = (
+        base_query.strip().rstrip(";")
+        + f" WHERE SystemModstamp >= {watermark_string}"
+    )
+
+    return incremental_query
+
+
 def extract_salesforce_objects(
     salesforce_auth: dict[str, str],
+    watermarks: dict[str, datetime],
     api_version: str | None = None
 ) -> dict[str, list[dict[str, Any]]]:
-    """Extract Account, Contact and Opportunity records."""
+    """
+    Incrementally extract Account, Contact and Opportunity
+    records using individual SystemModstamp watermarks.
+    """
 
     instance_url = salesforce_auth["instance_url"]
     access_token = salesforce_auth["access_token"]
@@ -76,9 +160,25 @@ def extract_salesforce_objects(
 
     extracted_data = {}
 
-    for object_name, soql_query in SALESFORCE_QUERIES.items():
+    for object_name, base_query in SALESFORCE_QUERIES.items():
 
-        logger.info("Starting extraction for %s", object_name)
+        logger.info(
+            "Starting incremental extraction for %s",
+            object_name
+        )
+
+        watermark = watermarks[object_name]
+
+        soql_query = build_incremental_soql(
+            base_query=base_query,
+            watermark=watermark
+        )
+
+        logger.info(
+            "%s extraction watermark: %s",
+            object_name,
+            watermark
+        )
 
         records = extract_salesforce_records(
             instance_url=instance_url,
@@ -90,7 +190,7 @@ def extract_salesforce_objects(
         extracted_data[object_name] = records
 
         logger.info(
-            "%s extraction completed. Records: %s",
+            "%s incremental extraction completed. Records: %s",
             object_name,
             len(records)
         )
@@ -104,8 +204,8 @@ def write_salesforce_raw_data(
     raw_base_path: str
 ) -> dict[str, Any]:
     """
-    Write original Salesforce records as JSON Lines
-    into the ADLS Gen2 Raw layer.
+    Write incremental Salesforce records as JSON Lines
+    into ADLS Gen2 Raw layer.
 
     Each ingestion run receives a unique directory.
     """
@@ -119,17 +219,21 @@ def write_salesforce_raw_data(
     for object_name, records in salesforce_data.items():
 
         if not records:
-            logger.warning(
-                "No records received for %s. Skipping write.",
+
+            logger.info(
+                "No new records for %s. Skipping Raw write.",
                 object_name
             )
+
             ingestion_results[object_name] = {
                 "record_count": 0,
+                "target_path": None,
+                "max_systemmodstamp": None,
                 "status": "SKIPPED"
             }
+
             continue
 
-        # Preserve the original Salesforce response fields.
         json_records = [
             (json.dumps(record, ensure_ascii=False),)
             for record in records
@@ -146,20 +250,32 @@ def write_salesforce_raw_data(
             f"run_id={run_timestamp}"
         )
 
-        # Fail instead of overwriting an existing ingestion.
         json_df.write \
             .format("text") \
             .mode("append") \
             .save(target_path)
 
+        systemmodstamp_values = [
+            record["SystemModstamp"]
+            for record in records
+            if record.get("SystemModstamp") is not None
+        ]
+
+        max_systemmodstamp = (
+            max(systemmodstamp_values)
+            if systemmodstamp_values
+            else None
+        )
+
         ingestion_results[object_name] = {
             "record_count": len(records),
             "target_path": target_path,
+            "max_systemmodstamp": max_systemmodstamp,
             "status": "SUCCESS"
         }
 
         logger.info(
-            "%s raw ingestion completed. Records: %s",
+            "%s Raw ingestion completed. Records: %s",
             object_name,
             len(records)
         )
@@ -182,24 +298,37 @@ def run_salesforce_raw_ingestion(
     api_version: str | None = None
 ) -> dict[str, Any]:
     """
-    Execute the complete Salesforce-to-ADLS Raw ingestion.
+    Execute incremental Salesforce-to-ADLS Raw ingestion.
+
+    Watermarks are read but NOT updated here.
+    They must be updated after the complete pipeline succeeds.
     """
 
-    logger.info("Salesforce Raw ingestion started")
+    logger.info(
+        "Salesforce incremental Raw ingestion started"
+    )
 
-    # Step 1: Authenticate securely using Unity Catalog secrets.
+    # STEP 1: Read existing watermarks.
+
+    watermarks = get_salesforce_watermarks(spark)
+
+    # STEP 2: Authenticate with Salesforce.
+
     salesforce_auth = get_salesforce_access_token(
         dbutils=dbutils,
         login_url=login_url
     )
 
-    # Step 2: Extract Salesforce objects.
+    # STEP 3: Extract only changed records.
+
     salesforce_data = extract_salesforce_objects(
         salesforce_auth=salesforce_auth,
+        watermarks=watermarks,
         api_version=api_version
     )
 
-    # Step 3: Write original records to ADLS Gen2.
+    # STEP 4: Write incremental records into ADLS Raw.
+
     ingestion_result = write_salesforce_raw_data(
         spark=spark,
         salesforce_data=salesforce_data,
@@ -207,7 +336,8 @@ def run_salesforce_raw_ingestion(
     )
 
     logger.info(
-        "Salesforce Raw ingestion completed. Total records: %s",
+        "Salesforce incremental Raw ingestion completed. "
+        "Total records: %s",
         ingestion_result["total_records"]
     )
 
