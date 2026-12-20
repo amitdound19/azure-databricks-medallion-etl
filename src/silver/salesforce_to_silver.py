@@ -7,13 +7,14 @@ from pyspark.sql.functions import (
     col,
     concat_ws,
     current_timestamp,
+    expr,
     lit,
     row_number,
     struct,
     to_date,
     to_json,
-    to_timestamp,
     trim,
+    try_to_timestamp,
     when
 )
 from pyspark.sql.window import Window
@@ -128,7 +129,8 @@ def validate_salesforce_records(
         ),
         when(
             col("SystemModstamp").isNull()
-            | to_timestamp(col("SystemModstamp")).isNull(),
+            | (trim(col("SystemModstamp")) == "")
+            | try_to_timestamp(col("SystemModstamp")).isNull(),
             lit("INVALID_OR_MISSING_SYSTEMMODSTAMP")
         )
     ]
@@ -161,16 +163,19 @@ def validate_salesforce_records(
             ),
             when(
                 col("CloseDate").isNull()
-                | to_date(col("CloseDate"), "yyyy-MM-dd").isNull(),
+                | try_to_timestamp(
+                    col("CloseDate"),
+                    lit("yyyy-MM-dd")
+                ).isNull(),
                 lit("INVALID_OR_MISSING_CLOSEDATE")
             ),
             when(
-                col("Amount").cast("double") < 0,
+                expr("try_cast(Amount AS DOUBLE)") < 0,
                 lit("NEGATIVE_OPPORTUNITY_AMOUNT")
             ),
             when(
                 col("Amount").isNotNull()
-                & col("Amount").cast("double").isNull(),
+                & expr("try_cast(Amount AS DOUBLE)").isNull(),
                 lit("INVALID_OPPORTUNITY_AMOUNT")
             )
         ])
@@ -312,14 +317,19 @@ def convert_salesforce_data_types(
 
         df = df.withColumn(
             "SystemModstamp",
-            to_timestamp(col("SystemModstamp"))
+            try_to_timestamp(col("SystemModstamp"))
         )
 
     if object_name == "Opportunity":
 
         df = df.withColumn(
             "CloseDate",
-            to_date(col("CloseDate"), "yyyy-MM-dd")
+            to_date(
+                try_to_timestamp(
+                    col("CloseDate"),
+                    lit("yyyy-MM-dd")
+                )
+            )
         )
 
     return df
@@ -353,23 +363,18 @@ def transform_salesforce_data(
         object_name
     )
 
-    # 1. Remove Salesforce API attributes metadata.
     if "attributes" in df.columns:
         df = df.drop("attributes")
 
-    # 2. Standardize string columns.
     df = standardize_string_columns(df)
 
-    # 3. Remove duplicate records.
     df = remove_duplicate_records(df)
 
-    # 4. Convert data types.
     df = convert_salesforce_data_types(
         df,
         object_name
     )
 
-    # 5. Add Silver metadata.
     df = add_silver_metadata(df)
 
     return df
@@ -420,7 +425,6 @@ def process_salesforce_object(
         object_name
     )
 
-    # Step 1: Read Bronze.
     bronze_df = read_bronze_table(
         spark,
         source_table
@@ -428,14 +432,11 @@ def process_salesforce_object(
 
     bronze_count = bronze_df.count()
 
-    # Step 2: Remove Salesforce API attributes.
     if "attributes" in bronze_df.columns:
         bronze_df = bronze_df.drop("attributes")
 
-    # Step 3: Standardize strings.
     bronze_df = standardize_string_columns(bronze_df)
 
-    # Step 4: Apply data quality validation.
     valid_df, invalid_df = validate_salesforce_records(
         bronze_df,
         object_name
@@ -443,21 +444,18 @@ def process_salesforce_object(
 
     valid_count = valid_df.count()
 
-    # Step 5: Save invalid records to quarantine.
     rejected_count = write_quarantine_records(
         invalid_df=invalid_df,
         object_name=object_name,
         run_id=run_id
     )
 
-    # Step 6: Remove duplicates from valid records.
     deduplicated_df = remove_duplicate_records(valid_df)
 
     silver_before_metadata_count = deduplicated_df.count()
 
     duplicate_count = valid_count - silver_before_metadata_count
 
-    # Step 7: Convert types and add metadata.
     silver_df = convert_salesforce_data_types(
         deduplicated_df,
         object_name
@@ -465,13 +463,11 @@ def process_salesforce_object(
 
     silver_df = add_silver_metadata(silver_df)
 
-    # Step 8: Write Silver Delta table.
     write_silver_table(
         silver_df,
         target_table
     )
 
-    # Step 9: Validate Silver table.
     actual_silver_count = (
         spark.table(target_table).count()
     )
