@@ -2,13 +2,24 @@
 import argparse
 import logging
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from pyspark.sql.functions import (
     col,
     current_timestamp,
     to_timestamp
+)
+from pyspark.sql.types import (
+    StructType,
+    StructField,
+    StringType,
+    TimestampType,
+    DoubleType,
+    LongType
 )
 from delta.tables import DeltaTable
 
@@ -20,14 +31,11 @@ from delta.tables import DeltaTable
 def find_project_root() -> Path:
     """
     Find the repository root without depending on __file__.
-
-    Supports local execution and Databricks Serverless
-    spark_python_task execution.
+    Supports local execution and Databricks Serverless.
     """
 
     candidates = []
 
-    # 1. Use __file__ when available.
     script_file = globals().get("__file__")
 
     if script_file:
@@ -36,20 +44,17 @@ def find_project_root() -> Path:
         except (OSError, RuntimeError):
             pass
 
-    # 2. Check the script argument.
     if sys.argv and sys.argv[0]:
         try:
             candidates.append(Path(sys.argv[0]).resolve())
         except (OSError, RuntimeError):
             pass
 
-    # 3. Check the current working directory.
     try:
         candidates.append(Path.cwd().resolve())
     except (OSError, RuntimeError):
         pass
 
-    # 4. Check Python import paths.
     for entry in sys.path:
         if entry:
             try:
@@ -57,7 +62,6 @@ def find_project_root() -> Path:
             except (OSError, RuntimeError):
                 continue
 
-    # Search each candidate and its parent directories.
     checked_paths = set()
 
     for candidate in candidates:
@@ -155,6 +159,10 @@ WATERMARK_TABLE = (
     f"{CATALOG_NAME}.metadata.ingestion_watermark"
 )
 
+AUDIT_TABLE = (
+    f"{CATALOG_NAME}.metadata.pipeline_audit"
+)
+
 
 # ---------------------------------------------------------
 # LOGGING
@@ -168,6 +176,197 @@ logging.basicConfig(
 logger = logging.getLogger("salesforce_incremental_pipeline")
 
 logger.info("Project root detected: %s", PROJECT_ROOT)
+
+
+# ---------------------------------------------------------
+# AUDIT TABLE SCHEMA
+# ---------------------------------------------------------
+
+AUDIT_SCHEMA = StructType([
+    StructField("pipeline_run_id", StringType(), False),
+    StructField("source_run_id", StringType(), True),
+    StructField("environment", StringType(), False),
+    StructField("layer_name", StringType(), False),
+    StructField("start_timestamp", TimestampType(), False),
+    StructField("end_timestamp", TimestampType(), False),
+    StructField("duration_seconds", DoubleType(), False),
+    StructField("input_records", LongType(), True),
+    StructField("output_records", LongType(), True),
+    StructField("status", StringType(), False),
+    StructField("error_message", StringType(), True),
+    StructField("created_timestamp", TimestampType(), False)
+])
+
+
+# ---------------------------------------------------------
+# WRITE AUDIT RECORD
+# ---------------------------------------------------------
+
+def write_audit_record(
+    spark: Any,
+    pipeline_run_id: str,
+    source_run_id: str | None,
+    environment: str,
+    layer_name: str,
+    start_timestamp: datetime,
+    end_timestamp: datetime,
+    duration_seconds: float,
+    input_records: int | None,
+    output_records: int | None,
+    status: str,
+    error_message: str | None = None
+) -> None:
+    """
+    Write one processing-layer audit record to Delta.
+    """
+
+    created_timestamp = datetime.now(
+        timezone.utc
+    ).replace(tzinfo=None)
+
+    audit_record = [(
+        pipeline_run_id,
+        source_run_id,
+        environment,
+        layer_name,
+        start_timestamp,
+        end_timestamp,
+        float(duration_seconds),
+        input_records,
+        output_records,
+        status,
+        error_message,
+        created_timestamp
+    )]
+
+    audit_df = spark.createDataFrame(
+        audit_record,
+        schema=AUDIT_SCHEMA
+    )
+
+    (
+        audit_df.write
+        .format("delta")
+        .mode("append")
+        .saveAsTable(AUDIT_TABLE)
+    )
+
+    logger.info(
+        "Audit record written for %s. Status: %s",
+        layer_name,
+        status
+    )
+
+
+# ---------------------------------------------------------
+# EXECUTE AND AUDIT PIPELINE STAGE
+# ---------------------------------------------------------
+
+def execute_audited_stage(
+    spark: Any,
+    pipeline_run_id: str,
+    source_run_id: str | None,
+    environment: str,
+    layer_name: str,
+    action: Any,
+    input_records: int | None = None,
+    output_count: Any = None
+) -> Any:
+    """
+    Execute a pipeline stage and capture its audit details.
+    """
+
+    start_timestamp = datetime.now(
+        timezone.utc
+    ).replace(tzinfo=None)
+
+    start_time = time.perf_counter()
+
+    logger.info(
+        "Starting %s processing.",
+        layer_name
+    )
+
+    try:
+
+        result = action()
+
+        duration_seconds = (
+            time.perf_counter() - start_time
+        )
+
+        end_timestamp = datetime.now(
+            timezone.utc
+        ).replace(tzinfo=None)
+
+        output_records = (
+            output_count(result)
+            if output_count is not None
+            else None
+        )
+
+        write_audit_record(
+            spark=spark,
+            pipeline_run_id=pipeline_run_id,
+            source_run_id=source_run_id,
+            environment=environment,
+            layer_name=layer_name,
+            start_timestamp=start_timestamp,
+            end_timestamp=end_timestamp,
+            duration_seconds=duration_seconds,
+            input_records=input_records,
+            output_records=output_records,
+            status="SUCCESS"
+        )
+
+        logger.info(
+            "%s completed successfully in %.2f seconds.",
+            layer_name,
+            duration_seconds
+        )
+
+        return result
+
+    except Exception as exc:
+
+        duration_seconds = (
+            time.perf_counter() - start_time
+        )
+
+        end_timestamp = datetime.now(
+            timezone.utc
+        ).replace(tzinfo=None)
+
+        logger.exception(
+            "%s processing failed.",
+            layer_name
+        )
+
+        try:
+
+            write_audit_record(
+                spark=spark,
+                pipeline_run_id=pipeline_run_id,
+                source_run_id=source_run_id,
+                environment=environment,
+                layer_name=layer_name,
+                start_timestamp=start_timestamp,
+                end_timestamp=end_timestamp,
+                duration_seconds=duration_seconds,
+                input_records=input_records,
+                output_records=None,
+                status="FAILED",
+                error_message=str(exc)[:4000]
+            )
+
+        except Exception:
+
+            logger.exception(
+                "Unable to write failure audit for %s.",
+                layer_name
+            )
+
+        raise
 
 
 # ---------------------------------------------------------
@@ -190,7 +389,10 @@ def validate_pipeline_result(
             f"Status: {result.get('status', 'MISSING')}"
         )
 
-    logger.info("%s validation successful.", stage_name)
+    logger.info(
+        "%s validation successful.",
+        stage_name
+    )
 
 
 # ---------------------------------------------------------
@@ -374,6 +576,60 @@ def update_salesforce_watermarks(
 
 
 # ---------------------------------------------------------
+# GOLD PIPELINE
+# ---------------------------------------------------------
+
+def run_gold_pipeline(spark: Any) -> None:
+    """
+    Execute all Gold dimension, fact and aggregation processes.
+    """
+
+    logger.info(
+        "Creating Account SCD Type 2 dimension."
+    )
+
+    create_dim_account_scd2(spark)
+    validate_dim_account_scd2(spark)
+
+    logger.info(
+        "Account dimension completed."
+    )
+
+    logger.info(
+        "Creating Contact dimension."
+    )
+
+    create_dim_contact(spark)
+    validate_dim_contact(spark)
+
+    logger.info(
+        "Contact dimension completed."
+    )
+
+    logger.info(
+        "Creating Opportunity fact table."
+    )
+
+    create_fact_opportunity(spark)
+    validate_fact_opportunity(spark)
+
+    logger.info(
+        "Opportunity fact completed."
+    )
+
+    logger.info(
+        "Creating Sales aggregation."
+    )
+
+    create_sales_aggregation(spark)
+    validate_sales_aggregation(spark)
+
+    logger.info(
+        "Gold processing completed successfully."
+    )
+
+
+# ---------------------------------------------------------
 # MAIN PIPELINE
 # ---------------------------------------------------------
 
@@ -385,10 +641,16 @@ def run_pipeline(environment: str) -> None:
             "Production configuration is not available yet."
         )
 
+    pipeline_run_id = str(uuid4())
+    source_run_id = None
+
     logger.info("=" * 60)
-    logger.info("SALESFORCE INCREMENTAL PIPELINE STARTED")
+    logger.info(
+        "SALESFORCE INCREMENTAL PIPELINE STARTED"
+    )
     logger.info("Environment: %s", environment)
     logger.info("Catalog: %s", CATALOG_NAME)
+    logger.info("Pipeline Run ID: %s", pipeline_run_id)
     logger.info("Project root: %s", PROJECT_ROOT)
     logger.info("=" * 60)
 
@@ -396,20 +658,36 @@ def run_pipeline(environment: str) -> None:
     # STEP 1: RAW INGESTION
     # -----------------------------------------------------
 
-    logger.info("STEP 1: Starting Salesforce Raw ingestion.")
+    def run_raw_stage():
 
-    raw_result = run_salesforce_raw_ingestion(
+        raw_result = run_salesforce_raw_ingestion(
+            spark=spark,
+            dbutils=dbutils,
+            login_url=LOGIN_URL,
+            raw_base_path=RAW_BASE_PATH
+        )
+
+        validate_raw_result(raw_result)
+
+        return raw_result
+
+    raw_result = execute_audited_stage(
         spark=spark,
-        dbutils=dbutils,
-        login_url=LOGIN_URL,
-        raw_base_path=RAW_BASE_PATH
+        pipeline_run_id=pipeline_run_id,
+        source_run_id=None,
+        environment=environment,
+        layer_name="RAW",
+        action=run_raw_stage,
+        output_count=lambda result: result.get(
+            "total_records", 0
+        )
     )
 
-    validate_raw_result(raw_result)
+    source_run_id = raw_result["run_id"]
 
     logger.info(
         "Raw ingestion successful. Run ID: %s",
-        raw_result.get("run_id")
+        source_run_id
     )
 
     logger.info(
@@ -421,18 +699,33 @@ def run_pipeline(environment: str) -> None:
     # STEP 2: BRONZE
     # -----------------------------------------------------
 
-    logger.info("STEP 2: Starting Bronze processing.")
+    def run_bronze_stage():
 
-    bronze_result = run_salesforce_bronze_pipeline(
+        bronze_result = run_salesforce_bronze_pipeline(
+            spark=spark,
+            raw_base_path=RAW_BASE_PATH,
+            raw_run_id=raw_result["run_id"],
+            ingestion_result=raw_result
+        )
+
+        validate_pipeline_result(
+            bronze_result,
+            "Bronze pipeline"
+        )
+
+        return bronze_result
+
+    bronze_result = execute_audited_stage(
         spark=spark,
-        raw_base_path=RAW_BASE_PATH,
-        raw_run_id=raw_result["run_id"],
-        ingestion_result=raw_result
-    )
-
-    validate_pipeline_result(
-        bronze_result,
-        "Bronze pipeline"
+        pipeline_run_id=pipeline_run_id,
+        source_run_id=source_run_id,
+        environment=environment,
+        layer_name="BRONZE",
+        action=run_bronze_stage,
+        input_records=raw_result.get("total_records", 0),
+        output_count=lambda result: result.get(
+            "total_records", 0
+        )
     )
 
     logger.info(
@@ -444,15 +737,30 @@ def run_pipeline(environment: str) -> None:
     # STEP 3: SILVER
     # -----------------------------------------------------
 
-    logger.info("STEP 3: Starting Silver processing.")
+    def run_silver_stage():
 
-    silver_result = run_salesforce_silver_pipeline(
-        spark=spark
-    )
+        silver_result = run_salesforce_silver_pipeline(
+            spark
+        )
 
-    validate_pipeline_result(
-        silver_result,
-        "Silver pipeline"
+        validate_pipeline_result(
+            silver_result,
+            "Silver pipeline"
+        )
+
+        return silver_result
+
+    silver_result = execute_audited_stage(
+        spark=spark,
+        pipeline_run_id=pipeline_run_id,
+        source_run_id=source_run_id,
+        environment=environment,
+        layer_name="SILVER",
+        action=run_silver_stage,
+        input_records=bronze_result.get("total_records", 0),
+        output_count=lambda result: result.get(
+            "total_silver_records", 0
+        )
     )
 
     logger.info(
@@ -464,36 +772,16 @@ def run_pipeline(environment: str) -> None:
     # STEP 4: GOLD
     # -----------------------------------------------------
 
-    logger.info("STEP 4: Starting Gold processing.")
-
-    logger.info("Creating Account SCD Type 2 dimension.")
-
-    create_dim_account_scd2(spark)
-    validate_dim_account_scd2(spark)
-
-    logger.info("Account dimension completed.")
-
-    logger.info("Creating Contact dimension.")
-
-    create_dim_contact(spark)
-    validate_dim_contact(spark)
-
-    logger.info("Contact dimension completed.")
-
-    logger.info("Creating Opportunity fact table.")
-
-    create_fact_opportunity(spark)
-    validate_fact_opportunity(spark)
-
-    logger.info("Opportunity fact completed.")
-
-    logger.info("Creating Sales aggregation.")
-
-    create_sales_aggregation(spark)
-    validate_sales_aggregation(spark)
-
-    logger.info(
-        "Gold processing completed successfully."
+    execute_audited_stage(
+        spark=spark,
+        pipeline_run_id=pipeline_run_id,
+        source_run_id=source_run_id,
+        environment=environment,
+        layer_name="GOLD",
+        action=lambda: run_gold_pipeline(spark),
+        input_records=silver_result.get(
+            "total_silver_records", 0
+        )
     )
 
     # -----------------------------------------------------
@@ -514,9 +802,12 @@ def run_pipeline(environment: str) -> None:
     # -----------------------------------------------------
 
     logger.info("=" * 60)
-    logger.info("SALESFORCE INCREMENTAL PIPELINE COMPLETED")
+    logger.info(
+        "SALESFORCE INCREMENTAL PIPELINE COMPLETED"
+    )
     logger.info("Environment: %s", environment)
-    logger.info("Run ID: %s", raw_result.get("run_id"))
+    logger.info("Pipeline Run ID: %s", pipeline_run_id)
+    logger.info("Source Run ID: %s", source_run_id)
     logger.info("=" * 60)
 
 
