@@ -2,6 +2,8 @@
 import logging
 from typing import Any
 
+from delta.tables import DeltaTable
+
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.functions import (
     col,
@@ -218,7 +220,7 @@ def write_quarantine_records(
         return 0
 
     logger.warning(
-        "Quarantining %s invalid %s records.",
+        "Processing %s invalid %s records.",
         rejected_count,
         object_name
     )
@@ -243,18 +245,69 @@ def write_quarantine_records(
         current_timestamp().alias("quarantined_at")
     )
 
-    (
-        quarantine_df.write
-        .format("delta")
-        .mode("append")
-        .option("mergeSchema", "true")
-        .saveAsTable(QUARANTINE_TABLE)
-    )
+    # Remove duplicate records from the source DataFrame
+    # before executing Delta MERGE.
+
+    quarantine_df = quarantine_df.dropDuplicates([
+        "object_name",
+        "run_id",
+        "quarantine_reason",
+        "record_json"
+    ])
+
+    spark = invalid_df.sparkSession
+
+    # First-time table creation.
+
+    if not spark.catalog.tableExists(QUARANTINE_TABLE):
+
+        (
+            quarantine_df.write
+            .format("delta")
+            .mode("errorifexists")
+            .saveAsTable(QUARANTINE_TABLE)
+        )
+
+        logger.info(
+            "Quarantine table created: %s",
+            QUARANTINE_TABLE
+        )
+
+    else:
+
+        # Existing table: use Delta MERGE to avoid duplicates.
+
+        target = DeltaTable.forName(
+            spark,
+            QUARANTINE_TABLE
+        )
+
+        merge_condition = """
+            target.object_name = source.object_name
+            AND target.run_id = source.run_id
+            AND target.quarantine_reason = source.quarantine_reason
+            AND target.record_json = source.record_json
+        """
+
+        (
+            target.alias("target")
+            .merge(
+                quarantine_df.alias("source"),
+                merge_condition
+            )
+            .whenNotMatchedInsertAll()
+            .execute()
+        )
+
+        logger.info(
+            "Quarantine Delta MERGE completed for %s.",
+            object_name
+        )
 
     logger.info(
-        "%s invalid records saved to %s.",
+        "%s invalid records processed for %s.",
         rejected_count,
-        QUARANTINE_TABLE
+        object_name
     )
 
     return rejected_count
